@@ -23,4 +23,3 @@ dev-dist
 *.njsproj
 *.sln
 *.sw?
-config.bat
