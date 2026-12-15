@@ -8,8 +8,42 @@ interface CommandPaletteProps {
     onOpenChange: (open: boolean) => void;
 }
 
-function normalize(s: string): string {
-    return s.toLowerCase().replace(/[^a-z0-9]/g, "");
+const MAX_RESULTS = 3;
+
+const WORD_PATTERN = /[a-z0-9]+(?:['’][a-z0-9]+)*/g;
+const EXACT_WORD_SCORE = 1;
+const PREFIX_WORD_SCORE = 0.75;
+const FUZZY_WORD_SCORE = 0.5;
+const FIRST_LINE_WEIGHT = 0.3;
+const PHRASE_PREFIX_BONUS = 0.5;
+const PHRASE_CONTAINS_BONUS = 0.35;
+const PHRASE_BODY_BONUS = 0.2;
+
+const hymnSources = import.meta.glob("./hymns/*.tsx", {
+    query: "?raw",
+    import: "default",
+    eager: true,
+}) as Record<string, string>;
+
+function extractLyrics(source: string): string {
+    return source
+        .replace(/<h4[^>]*>[\s\S]*?<\/h4>/g, " ")
+        .replace(/<[^>]*>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function normalize(text: string): string {
+    return text.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function wordsOf(text: string): string[] {
+    return (
+        text
+            .toLowerCase()
+            .match(WORD_PATTERN)
+            ?.map((w) => w.replace(/['’]/g, "")) ?? []
+    );
 }
 
 function levenshtein(a: string, b: string): number {
@@ -36,73 +70,131 @@ function levenshtein(a: string, b: string): number {
     return prev[n];
 }
 
-function scoreHymn(query: string, hymn: { number: number; firstLine: string }): number | null {
-    const rawQ = query.trim().toLowerCase();
-    const numStr = String(hymn.number);
+interface HymnEntry {
+    hymn: (typeof hymnsData)[number];
+    text: string;
+    normFirstLine: string;
+    normText: string;
+    words: Set<string>;
+    firstLineWords: Set<string>;
+}
 
-    // Exact or prefix match on hymn number
-    if (numStr === rawQ) return 1000;
-    if (numStr.startsWith(rawQ)) return 900;
+interface WordMatch {
+    word: string;
+    quality: number;
+    postings: number[];
+}
 
-    const normQ = normalize(query);
-    if (!normQ) return null;
+const entries: HymnEntry[] = hymnsData.map((hymn) => {
+    const source = hymnSources[`./hymns/${hymn.number}.tsx`];
+    const text = source ? extractLyrics(source) : hymn.firstLine;
+    const normText = normalize(text);
+    const normFirstLine = normalize(hymn.firstLine);
+    const words = new Set(wordsOf(text));
+    const firstLineWords = new Set(wordsOf(hymn.firstLine));
+    return { hymn, text, normFirstLine, normText, words, firstLineWords };
+});
 
-    const normTarget = normalize(hymn.firstLine);
+const vocabulary = new Set<string>();
+const postings = new Map<string, number[]>();
+entries.forEach((entry, idx) => {
+    entry.words.forEach((word) => {
+        vocabulary.add(word);
+        const list = postings.get(word);
+        if (list) list.push(idx);
+        else postings.set(word, [idx]);
+    });
+});
 
-    // Exact or prefix on full normalized lyrics
-    if (normTarget === normQ) return 850;
-    if (normTarget.startsWith(normQ)) return 750;
-    if (normTarget.includes(normQ)) return 650;
+function findWordMatches(token: string): WordMatch[] {
+    if (vocabulary.has(token)) {
+        return [{ word: token, quality: EXACT_WORD_SCORE, postings: postings.get(token)! }];
+    }
 
-    // Substring window fuzzy matching on normalized lyrics
-    const qLen = normQ.length;
-    const tLen = normTarget.length;
-    let bestWindowDist = Infinity;
+    const prefixMatches: WordMatch[] = [];
+    for (const word of vocabulary) {
+        if (word.startsWith(token) || (word.length >= 3 && token.startsWith(word))) {
+            prefixMatches.push({ word, quality: PREFIX_WORD_SCORE, postings: postings.get(word)! });
+        }
+    }
+    if (prefixMatches.length > 0) return prefixMatches;
 
-    if (tLen >= qLen) {
-        for (let len = Math.max(1, qLen - 2); len <= qLen + 2; len++) {
-            for (let i = 0; i + len <= tLen; i++) {
-                const sub = normTarget.slice(i, i + len);
-                const d = levenshtein(normQ, sub);
-                if (d < bestWindowDist) {
-                    bestWindowDist = d;
-                    if (bestWindowDist === 0) break;
+    if (token.length < 4) return [];
+
+    const fuzzyMatches: WordMatch[] = [];
+    for (const word of vocabulary) {
+        if (Math.abs(word.length - token.length) > 1) continue;
+        if (levenshtein(token, word) <= 1) {
+            fuzzyMatches.push({ word, quality: FUZZY_WORD_SCORE, postings: postings.get(word)! });
+        }
+    }
+    return fuzzyMatches;
+}
+
+function searchHymns(query: string): HymnEntry[] {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+
+    if (/^\d+$/.test(q)) {
+        const exact = entries.filter((e) => e.hymn.number === Number(q));
+        if (exact.length > 0) return exact;
+        return entries
+            .filter((e) => String(e.hymn.number).startsWith(q))
+            .sort((a, b) => a.hymn.number - b.hymn.number)
+            .slice(0, MAX_RESULTS);
+    }
+
+    const tokens = [
+        ...new Set(
+            (q.match(WORD_PATTERN) ?? [])
+                .map((t) => t.replace(/['’]/g, ""))
+                .filter((t) => t.length >= 2)
+        ),
+    ];
+    if (tokens.length === 0) return [];
+
+    const tokenMatches = tokens.map(findWordMatches);
+    if (tokenMatches.some((m) => m.length === 0)) return [];
+
+    const candidates = new Set<number>();
+    tokenMatches.forEach((matches) => {
+        matches.forEach((m) => m.postings.forEach((idx) => candidates.add(idx)));
+    });
+
+    const phrase = tokens.join("");
+
+    const scored = [...candidates]
+        .map((idx) => {
+            const entry = entries[idx];
+            let qualitySum = 0;
+            let firstLineHits = 0;
+
+            for (const matches of tokenMatches) {
+                let best = 0;
+                for (const m of matches) {
+                    if (entry.words.has(m.word) && m.quality > best) {
+                        best = m.quality;
+                    }
+                }
+                if (best === 0) return null;
+                qualitySum += best;
+                if (matches.some((m) => m.quality === best && entry.firstLineWords.has(m.word))) {
+                    firstLineHits++;
                 }
             }
-            if (bestWindowDist === 0) break;
-        }
-    } else {
-        bestWindowDist = levenshtein(normQ, normTarget);
-    }
 
-    const windowSimilarity = Math.max(0, (qLen - bestWindowDist) / qLen);
+            let score = qualitySum / tokens.length + FIRST_LINE_WEIGHT * (firstLineHits / tokens.length);
+            if (entry.normFirstLine.startsWith(phrase)) score += PHRASE_PREFIX_BONUS;
+            else if (entry.normFirstLine.includes(phrase)) score += PHRASE_CONTAINS_BONUS;
+            else if (entry.normText.includes(phrase)) score += PHRASE_BODY_BONUS;
 
-    // Word token level fuzzy matching
-    const qTokens = query.toLowerCase().split(/[^\w]+/).filter(Boolean);
-    const targetTokens = hymn.firstLine.toLowerCase().split(/[^\w]+/).filter(Boolean);
+            return { entry, score };
+        })
+        .filter((item): item is { entry: HymnEntry; score: number } => item !== null)
+        .sort((a, b) => b.score - a.score || a.entry.hymn.number - b.entry.hymn.number)
+        .slice(0, MAX_RESULTS);
 
-    let tokenScore = 0;
-    for (const qWord of qTokens) {
-        let bestWordDist = Infinity;
-        for (const tWord of targetTokens) {
-            const d = levenshtein(qWord, tWord);
-            if (d < bestWordDist) bestWordDist = d;
-        }
-        const wLen = qWord.length;
-        const maxAllowed = wLen <= 3 ? 1 : wLen <= 6 ? 2 : 3;
-        if (bestWordDist <= maxAllowed) {
-            tokenScore += (wLen - bestWordDist) / wLen;
-        }
-    }
-
-    const tokenRatio = qTokens.length > 0 ? tokenScore / qTokens.length : 0;
-    const overallScore = Math.max(windowSimilarity, tokenRatio);
-
-    if (overallScore >= 0.45) {
-        return overallScore * 500;
-    }
-
-    return null;
+    return scored.map((item) => item.entry);
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
@@ -120,13 +212,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         if (!trimmed) {
             return hymnsData;
         }
-
-        const scored = hymnsData
-            .map((hymn) => ({ hymn, score: scoreHymn(trimmed, hymn) }))
-            .filter((item): item is { hymn: (typeof hymnsData)[0]; score: number } => item.score !== null)
-            .sort((a, b) => b.score - a.score);
-
-        return scored.map((item) => item.hymn);
+        return searchHymns(trimmed).map((entry) => entry.hymn);
     }, [search]);
 
     if (!open) return null;
